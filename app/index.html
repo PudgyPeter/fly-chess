@@ -1,0 +1,87 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Fly Chess</title>
+<style>
+body{margin:0;min-height:100vh;background:#0f1115;color:#e8e6e1;font:16px system-ui,sans-serif;display:flex;flex-wrap:wrap;gap:32px;justify-content:center;align-items:center;padding:24px;box-sizing:border-box}
+#board{display:grid;grid-template-columns:repeat(8,1fr);width:min(88vmin,560px);aspect-ratio:1;border-radius:10px;overflow:hidden;box-shadow:0 20px 50px #0008}
+#board button{border:0;padding:0;aspect-ratio:1;font-size:min(8.4vmin,54px);line-height:1;cursor:pointer;font-family:"Segoe UI Symbol","DejaVu Sans",serif}
+.l{background:#e9dcc3}.d{background:#8f6b4e}
+.w{color:#fff;text-shadow:0 0 2px #000,0 0 2px #000,0 1px 3px #000}.b{color:#111}
+#board .last{box-shadow:inset 0 0 0 100px #e8c54755}#board .sel{box-shadow:inset 0 0 0 4px #2f9e77}
+#board .to{background-image:radial-gradient(#2f9e77aa 22%,transparent 24%)}
+aside{width:min(88vw,440px)}h1{margin:0 0 4px}canvas{width:100%;background:#07080b;border-radius:10px;margin:14px 0}
+#status{font-size:18px;min-height:26px}#bar{height:8px;background:#111;border-radius:4px;overflow:hidden;border:1px solid #555}#fill{display:block;height:100%;width:50%;background:#eee;transition:width .4s}
+fieldset{border:1px solid #333;border-radius:10px;margin:0 0 10px}fieldset p{margin:8px 0}select{padding:8px;max-width:260px}
+#log{color:#9a978f;max-height:110px;overflow:auto}
+.btn{background:#e8c547;border:0;border-radius:8px;padding:10px 18px;font-weight:600;cursor:pointer;margin-right:8px}
+</style>
+<div id="board"></div>
+<aside><h1>Fly Chess</h1><div id="status">Your move</div>
+<canvas id="brain" width="880" height="520"></canvas>
+<div id="bar"><i id="fill"></i></div><small id="eval">The fly's opinion of the position</small><br>
+<small>9,000 of the fly's neurons. Brighter means more active after its latest move.</small>
+<p><button class="btn" id="new">New game</button><button class="btn" id="undo">Take back</button><button class="btn" id="side">Play Black</button></p><fieldset><legend>Learning (experimental)</legend>
+<label><input type="checkbox" id="learn"> Learn while playing</label>
+<p><button class="btn" id="prac">Start practice</button><span id="stats"></span></p>
+<p><select id="cks"></select> <button class="btn" id="load">Load</button></p>
+<p><button class="btn" id="save">Save checkpoint</button><button class="btn" id="reset">Original fly</button></p></fieldset>
+<div id="log"></div></aside>
+<script>
+const G={p:"♟",n:"♞",b:"♝",r:"♜",q:"♛",k:"♚"}, $=id=>document.getElementById(id);
+let human=true,moves=[],names=[],st,sel=null,busy=false,dots=[],act=null,game=0;
+const post=async(u)=>{const r=await fetch(u,{method:"POST",body:JSON.stringify({moves})});if(!r.ok)throw Error();return r.json()};
+function draw(){
+  const sq={};st.fen.split("/").forEach((row,i)=>{let f=0;for(const c of row){if(+c)f+=+c;else sq["abcdefgh"[f++]+(8-i)]=c}});
+  const last=moves.at(-1)||"";$("board").innerHTML="";
+  for(let i=0;i<64;i++){const r=human?8-(i>>3):1+(i>>3),f=human?i%8:7-i%8;
+    const s="abcdefgh"[f]+r,p=sq[s],e=document.createElement("button");
+    e.className=((r+f)%2?"d":"l");e.ariaLabel=s+(p?" "+p:"");
+    if(p){e.textContent=G[p.toLowerCase()]+"\uFE0E";e.classList.add(p===p.toUpperCase()?"w":"b")}
+    if(last.slice(0,2)===s||last.slice(2,4)===s)e.classList.add("last");
+    if(sel===s)e.classList.add("sel");
+    if(sel&&st.legal.some(m=>m.startsWith(sel+s)))e.classList.add("to");
+    e.onclick=()=>click(s);$("board").append(e)}
+  $("log").textContent=names.join("  ");
+}
+async function click(s){
+  if(busy||st.over||st.turn!==human)return;
+  const m=sel&&st.legal.find(m=>m.startsWith(sel+s)&&(m.length<5||m[4]==="q"));
+  if(!m){sel=st.legal.some(m=>m.startsWith(s))?s:null;return draw()}
+  const g=game;sel=null;busy=true;moves.push(m);names.push(m.slice(0,2)+"-"+m.slice(2,4));
+  try{const r=await post("/state");if(g!==game)return;st=r;draw()}catch{return lost()}
+  busy=false;await flyTurn();
+}
+const lost=()=>{$("status").textContent="Lost contact with the fly. Is the Fly Chess window still open?";busy=false};
+function value(v){$("fill").style.width=(50+50*v)+"%";$("eval").textContent="The fly's opinion: "+(Math.abs(v)<.15?"about even":v>0?"White is better":"Black is better")}
+async function flyTurn(){
+  if(st.over){$("status").textContent="Game over: "+st.over;return}
+  if(st.turn===human){$("status").textContent="Your move";return}
+  const g=game;busy=true;$("status").textContent="The fly is thinking…";
+  try{const r=await post("/fly");if(g!==game)return;st=r;moves.push(r.move);names.push(r.san);act=r.activity;value(r.value)}catch{return lost()}
+  busy=false;$("status").textContent=st.over?"Game over: "+st.over:"Your move";draw();
+}
+async function reset(){game++;sel=null;busy=false;st=await post("/state");value(0);draw();await flyTurn()}
+$("new").onclick=()=>{moves=[];names=[];act=null;reset()};
+$("undo").onclick=()=>{if(busy)return;let n=moves.length-1;while(n>=0&&(n%2===0)!==human)n--;if(n<0)return;moves.length=n;names.length=n;act=null;reset()};
+$("side").onclick=()=>{human=!human;$("side").textContent=human?"Play Black":"Play White";$("new").onclick()};
+let listed="";
+function show(s){
+  $("learn").checked=s.learning;$("prac").textContent=s.practising?"Stop practice":"Start practice";$("prac").dataset.on=s.practising?"1":"";
+  $("stats").textContent=s.learned.toLocaleString()+" positions studied, "+s.games+" practice games";
+  const k=s.checkpoints.join();
+  if(k!==listed){listed=k;const sel=$("cks").value;$("cks").replaceChildren(...s.checkpoints.map(n=>{const [kind,d,t,c]=n.replace(".npz","").split("-");
+    return new Option(`${d.slice(6)}/${d.slice(4,6)} ${t.slice(0,2)}:${t.slice(2,4)}:${t.slice(4)} ${kind}, ${c} studied`,n)}));if(s.checkpoints.includes(sel))$("cks").value=sel}
+}
+const act_=async(u,body={})=>{try{const r=await fetch(u,{method:"POST",body:JSON.stringify(body)});show(await r.json())}catch{lost()}};
+$("learn").onchange=e=>act_("/learning",{on:e.target.checked});
+$("prac").onclick=()=>act_("/practise",{on:!$("prac").dataset.on});
+$("save").onclick=()=>act_("/save");
+$("load").onclick=()=>$("cks").value&&act_("/load",{name:$("cks").value});
+$("reset").onclick=()=>act_("/reset");
+const poll=async()=>{try{show(await(await fetch("/status")).json())}catch{}setTimeout(poll,1500)};poll();
+function paint(t){
+  const c=$("brain").getContext("2d");c.clearRect(0,0,880,520);
+  const maxy=Math.max(...dots.map(d=>d[1]),0.01),k=Math.min(840,480/maxy),ox=(880-k)/2,oy=(520-maxy*k)/2;
+  dots.forEach((d,i)=>{let a=act?Math.min(1,act[i]*3):0;if(busy)a=Math.max(a*.4,Math.sin(t/200-d[0]*14)**8*.6);
+    c.fillStyle=`rgb(${60+195*a},${70+130*a},${100-40*a})`;const z=2+2*a;c.fillRect(ox+d[0]*k,oy+d[1]*k,z,z)});
+  requestAnimationFrame(paint)}
+(async()=>{dots=await(await fetch("/dots")).json();await reset();requestAnimationFrame(paint)})();
+</script>
