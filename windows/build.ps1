@@ -7,7 +7,7 @@ $url = "https://github.com/astral-sh/python-build-standalone/releases/download/2
 curl.exe -sSfL -o build\python.tgz $url; Check
 tar -xzf build\python.tgz -C $app; Check
 Rename-Item "$app\python" runtime
-& "$app\runtime\python.exe" -m pip install --no-warn-script-location --no-compile numpy==2.6.0 scipy==1.18.1 chess==1.11.2; Check
+& "$app\runtime\python.exe" -m pip install --no-warn-script-location --no-compile numpy==2.6.0 scipy==1.18.1 chess==2.1.0; Check
 Copy-Item app\app.py, app\core.py, app\index.html, app\fly.npz "$app\app"
 Copy-Item windows\README.txt $app
 gcc -O2 -s -municode -o "$app\FlyChess.exe" windows\launch.c; Check
