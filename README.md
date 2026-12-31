@@ -14,6 +14,9 @@ Higher difficulty levels get help from a material checker or from Stockfish.
 | `data/fly.bin` | the fly's wiring, built by `research/export_rust.py` |
 | `research/` | the original Python training and control experiments |
 
+`flychess --benchmark 100` compares ways of choosing moves. Over 100 positions, looking ahead cut blunders
+from 32 to 24.
+
 `cargo run --release` to run (uses `stockfish` if it can find one). GitHub Actions builds the installer,
 runs a self-test and takes a screenshot on Windows.
 

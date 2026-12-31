@@ -137,7 +137,10 @@ impl App {
         if self.over().is_none() && self.game.pos().turn() != self.human && !self.thinking {
             self.thinking = true;
             let id = (self.number, self.game.moves.len());
-            let _ = self.fly.send(Command::Think { id, game: self.game.clone(), level: self.level });
+            // short of time, the fly stops looking ahead
+            let hurried = self.clock.enabled() && self.clock.left(!self.human) < std::time::Duration::from_secs(30);
+            let level = if hurried && self.level == Level::Ahead { Level::Fly } else { self.level };
+            let _ = self.fly.send(Command::Think { id, game: self.game.clone(), level });
         }
     }
 

@@ -1,4 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod benchmark;
 mod brain;
 mod chess_game;
 mod clock;
@@ -16,6 +17,10 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "--selftest") {
         selftest::run(args.get(2).map_or("selftest.txt", |s| s));
+    }
+    if args.get(1).is_some_and(|a| a == "--benchmark") {
+        benchmark::run(args.get(2).and_then(|s| s.parse().ok()).unwrap_or(100));
+        return Ok(());
     }
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1180.0, 800.0]).with_min_inner_size([900.0, 640.0]),

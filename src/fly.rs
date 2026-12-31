@@ -10,16 +10,18 @@ use std::path::PathBuf;
 pub enum Level {
     Larva,
     Fly,
+    Ahead,
     Careful,
     Superfly,
 }
 
 impl Level {
-    pub const ALL: [Level; 4] = [Level::Larva, Level::Fly, Level::Careful, Level::Superfly];
+    pub const ALL: [Level; 5] = [Level::Larva, Level::Fly, Level::Ahead, Level::Careful, Level::Superfly];
     pub fn name(self) -> &'static str {
         match self {
             Level::Larva => "Larva",
             Level::Fly => "Pure fly",
+            Level::Ahead => "Look-ahead fly",
             Level::Careful => "Careful fly",
             Level::Superfly => "Superfly",
         }
@@ -28,11 +30,16 @@ impl Level {
         match self {
             Level::Larva => "The fly, but it often moves at random.",
             Level::Fly => "Only the fly brain and its decoder.",
+            Level::Ahead => "The fly alone, but it checks your replies before moving. Slower.",
             Level::Careful => "A simple helper stops most giveaways; the fly picks from the rest.",
             Level::Superfly => "Stockfish shortlists good moves; the fly picks one. Mostly Stockfish's strength.",
         }
     }
 }
+
+/// How many of its favourite moves "Look-ahead fly" checks, and how many of the worst replies it averages.
+const LOOK_WIDTH: usize = 10;
+const LOOK_WORST: usize = 3;
 
 /// Squashes a centipawn score to -1..1.
 pub fn squash(cp: i32) -> f32 {
@@ -93,6 +100,7 @@ impl Fly {
         let all: Vec<usize> = (0..moves.len()).collect();
         let shortlist: Vec<usize> = match level {
             Level::Fly => all,
+            Level::Ahead => vec![self.look_ahead(game, &after, &score, LOOK_WIDTH, LOOK_WORST)],
             Level::Larva if self.random() < 0.35 => vec![(self.random() * moves.len() as f32) as usize % moves.len()],
             Level::Larva => all,
             Level::Careful => near_best(&after.iter().map(|p| squash(coach::after_move(p))).collect::<Vec<_>>(), 0.08),
@@ -110,6 +118,50 @@ impl Fly {
             }
         }
         Some(Thought { mv: moves[best], value: raw[best].clamp(-1.0, 1.0), activity: shown[best].clone() })
+    }
+
+    /// Takes the fly's favourite moves, lets it judge every reply to each, and returns the move
+    /// whose worst replies are least bad. `scores` are from the mover's side.
+    pub fn look_ahead(&mut self, game: &Game, after: &[shakmaty::Chess], scores: &[f32], width: usize, worst: usize) -> usize {
+        let mut order: Vec<usize> = (0..after.len()).collect();
+        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        order.truncate(width);
+
+        // every reply to every shortlisted move, judged in one go
+        let mut boards = Vec::new();
+        let mut replies: Vec<Vec<Option<f32>>> = Vec::new(); // known score, or one to be read
+        for &i in &order {
+            let mut known = Vec::new();
+            for reply in after[i].legal_moves() {
+                let mut p = after[i].clone();
+                p.play_unchecked(reply);
+                if p.is_checkmate() {
+                    known.push(Some(-1e9));
+                } else if game.is_draw_after(&p) {
+                    known.push(Some(0.0));
+                } else {
+                    boards.push(features(&p));
+                    known.push(None);
+                }
+            }
+            replies.push(known);
+        }
+        let (z, _) = self.brain.read(&boards);
+        let sign = if game.pos().turn() == Color::White { 1.0 } else { -1.0 };
+        let mut read = z.iter().map(|z| sign * self.decoder.value(z));
+
+        let mut best = (order[0], f32::MIN);
+        for (&i, known) in order.iter().zip(replies) {
+            let mut values: Vec<f32> = known.into_iter().map(|k| k.unwrap_or_else(|| read.next().unwrap())).collect();
+            values.sort_by(f32::total_cmp);
+            values.truncate(worst);
+            // no replies means mate (handled by the caller) or stalemate
+            let value = if values.is_empty() { 0.0 } else { values.iter().sum::<f32>() / values.len() as f32 };
+            if value > best.1 {
+                best = (i, value);
+            }
+        }
+        best.0
     }
 
     /// The teacher's score for each move, from the mover's side, in -1..1.
