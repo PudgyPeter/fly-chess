@@ -17,6 +17,8 @@ pub fn run(report: &str) {
 
 fn check(log: &mut String) -> Option<()> {
     let folder = std::env::temp_dir().join(format!("flychess-selftest-{}", std::process::id()));
+    (crate::pieces::all_render() && crate::sound::bank().iter().all(|w| w.len() > 1000)).then_some(())?;
+    writeln!(log, "piece pictures and sounds built").ok()?;
     let teacher = Teacher::start();
     writeln!(log, "Stockfish found: {}", teacher.is_some()).ok()?;
     teacher.as_ref()?;

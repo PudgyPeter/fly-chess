@@ -1,9 +1,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod brain;
 mod chess_game;
+mod clock;
 mod coach;
 mod fly;
+mod pieces;
 mod selftest;
+mod sound;
 mod teacher;
 mod ui;
 mod worker;

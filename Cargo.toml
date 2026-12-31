@@ -1,11 +1,12 @@
 [package]
 name = "flychess"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
 eframe = "0.38.1"
 rayon = "1.12.0"
+resvg = "0.51.0"
 shakmaty = "0.31.0"
 
 [profile.release]
