@@ -5,6 +5,7 @@ mod clock;
 mod coach;
 mod fly;
 mod pieces;
+mod review;
 mod selftest;
 mod sound;
 mod teacher;

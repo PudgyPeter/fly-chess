@@ -51,8 +51,17 @@ fn check(log: &mut String) -> Option<()> {
     let name = fly.checkpoints().first()?.clone();
     fly.reset();
     (fly.load(&name) && fly.decoder.learned > 0).then_some(())?;
-    let rating = crate::worker::rate(fly.teacher.as_mut()?, &game)?;
-    writeln!(log, "e4 rated: {}; checkpoints work", rating.label).ok()?;
+    // review the quickest possible loss
+    let mut lost = Game::new();
+    for name in ["f2f3", "e7e5", "g2g4", "d8h4"] {
+        lost.push(lost.pos().legal_moves().into_iter().find(|m| uci(*m) == name)?);
+    }
+    let teacher = fly.teacher.as_mut()?;
+    let all: Option<Vec<_>> = (0..lost.positions.len()).map(|ply| crate::review::analyse(teacher, &lost, ply)).collect();
+    let all = all?;
+    let blunder = all[2].rating.as_ref()?;
+    (blunder.label == "Blunder" && all[4].eval == -1.0).then_some(())?;
+    writeln!(log, "review calls g4 a {}; checkpoints work", blunder.label).ok()?;
     let _ = std::fs::remove_dir_all(folder);
     Some(())
 }

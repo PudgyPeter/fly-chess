@@ -1,12 +1,15 @@
 //! Background threads, so the window never freezes. There is exactly one fly thread, so
 //! practice can never be started twice.
 use crate::chess_game::Game;
-use crate::fly::{squash, Fly, Level, Thought};
+use crate::fly::{Fly, Level, Thought};
+use crate::review::{self, Analysis, Rating};
 use crate::teacher::Teacher;
 use eframe::egui::Context;
 use shakmaty::{Move, Position};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 
 pub enum Command {
     Think { id: (u64, usize), game: Game, level: Level },
@@ -129,47 +132,46 @@ fn practise_one_move(fly: &mut Fly, practice: &mut (Game, bool)) {
     }
 }
 
-/// A move's verdict, from a second Stockfish so it never holds up the fly.
-#[derive(Clone)]
-pub struct Rating {
-    pub mark: &'static str,
-    pub label: &'static str,
-    pub better: Option<String>,
+/// Work for the second Stockfish, which never holds up the fly.
+pub enum Study {
+    /// Rate the last move of this game.
+    Rate((u64, usize), Game),
+    /// Go through every position of this game.
+    Review(u64, Game),
 }
 
-pub fn spawn_rater(ctx: Context) -> (Sender<((u64, usize), Game)>, Receiver<((u64, usize), Rating)>) {
-    let (tx, rx) = channel::<((u64, usize), Game)>();
+pub enum Studied {
+    Rating((u64, usize), Rating),
+    Position { number: u64, ply: usize, analysis: Analysis },
+}
+
+/// `current` is the game on screen; a review of any other game is abandoned.
+pub fn spawn_rater(ctx: Context, current: Arc<AtomicU64>) -> (Sender<Study>, Receiver<Studied>) {
+    let (tx, rx) = channel::<Study>();
     let (out, results) = channel();
     std::thread::spawn(move || {
         let Some(mut teacher) = Teacher::start() else { return };
-        for (id, game) in rx {
-            if let Some(r) = rate(&mut teacher, &game) {
-                let _ = out.send((id, r));
-                ctx.request_repaint();
+        for job in rx {
+            match job {
+                Study::Rate(id, game) => {
+                    let ply = game.moves.len().saturating_sub(1);
+                    if let Some(rating) = review::analyse(&mut teacher, &game, ply).and_then(|a| a.rating) {
+                        let _ = out.send(Studied::Rating(id, rating));
+                        ctx.request_repaint();
+                    }
+                }
+                Study::Review(number, game) => {
+                    for ply in 0..game.positions.len() {
+                        if current.load(Ordering::Relaxed) != number {
+                            break;
+                        }
+                        let Some(analysis) = review::analyse(&mut teacher, &game, ply) else { break };
+                        let _ = out.send(Studied::Position { number, ply, analysis });
+                        ctx.request_repaint();
+                    }
+                }
             }
         }
     });
     (tx, results)
-}
-
-/// Rates the last move of `game`.
-pub fn rate(teacher: &mut Teacher, game: &Game) -> Option<Rating> {
-    let mut before = game.clone();
-    before.pop();
-    let played = *game.moves.last()?;
-    let scores = teacher.scores(before.pos(), 10)?;
-    let best = scores.iter().max_by_key(|s| s.1)?;
-    let mine = scores.iter().find(|s| s.0 == played)?;
-    // how much winning chance the move gave away
-    let lost = (squash(best.1) - squash(mine.1)) / 2.0;
-    let (mark, label) = match lost {
-        _ if played == best.0 => ("★", "Best"),
-        l if l < 0.02 => ("", "Excellent"),
-        l if l < 0.05 => ("", "Good"),
-        l if l < 0.1 => ("?!", "Inaccuracy"),
-        l if l < 0.2 => ("?", "Mistake"),
-        _ => ("??", "Blunder"),
-    };
-    let better = (lost >= 0.05).then(|| shakmaty::san::SanPlus::from_move(before.pos().clone(), best.0).to_string());
-    Some(Rating { mark, label, better })
 }

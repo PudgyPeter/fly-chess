@@ -5,10 +5,13 @@ use crate::coach;
 use crate::fly::Level;
 use crate::pieces::Pieces;
 use crate::sound::{self, Sound};
-use crate::worker::{self, Command, Rating, Reply, Status};
+use crate::review::{Analysis, Rating};
+use crate::worker::{self, Command, Reply, Status, Studied, Study};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Rect, Sense, Stroke, StrokeKind};
 use shakmaty::{Color, Move, Piece, Position, Role, Square};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
 const LIGHT: Color32 = Color32::from_rgb(233, 220, 195);
@@ -16,7 +19,6 @@ const DARK: Color32 = Color32::from_rgb(143, 107, 78);
 const ACCENT: Color32 = Color32::from_rgb(232, 197, 71);
 const ARROW: Color32 = Color32::from_rgba_premultiplied(190, 120, 0, 200);
 
-type Id = (u64, usize);
 
 pub struct App {
     art: Pieces,
@@ -27,8 +29,10 @@ pub struct App {
     warned_low: bool,
     fly: Sender<Command>,
     replies: Receiver<Reply>,
-    rater: Sender<(Id, Game)>,
-    ratings_in: Receiver<(Id, Rating)>,
+    rater: Sender<Study>,
+    studied: Receiver<Studied>,
+    current: Arc<AtomicU64>, // lets the reviewer know which game is on screen
+    review: Option<Vec<Option<Analysis>>>, // one entry per position
     status: Status,
     dots: Vec<[f32; 2]>,
     activity: Vec<f32>,
@@ -74,10 +78,11 @@ impl App {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, Into::into);
         let (fly, replies) = worker::spawn(base.join("FlyChess").join("checkpoints"), cc.egui_ctx.clone());
-        let (rater, ratings_in) = worker::spawn_rater(cc.egui_ctx.clone());
+        let current = Arc::new(AtomicU64::new(0));
+        let (rater, studied) = worker::spawn_rater(cc.egui_ctx.clone(), current.clone());
         App {
             art: Pieces::load(&cc.egui_ctx), clock: Clock::new(0), control: 0, muted: false, announced_end: false, warned_low: false,
-            fly, replies, rater, ratings_in,
+            fly, replies, rater, studied, current, review: None,
             status: Status::default(), dots: Vec::new(), activity: Vec::new(), opinion: 0.0,
             game: Game::new(), number: 0, human: Color::White, level: Level::Fly, flipped: false,
             resigned: false, thinking: false, viewing: None, selected: None, dragging: None,
@@ -147,6 +152,8 @@ impl App {
 
     fn new_game(&mut self, human: Color) {
         self.number += 1;
+        self.current.store(self.number, Ordering::Relaxed);
+        self.review = None;
         self.human = human;
         self.flipped = human == Color::Black;
         self.game = Game::new();
@@ -179,6 +186,8 @@ impl App {
             self.game.pop();
         }
         self.number += 1; // ignore any answer still on its way
+        self.current.store(self.number, Ordering::Relaxed);
+        self.review = None;
         self.ratings.retain(|&ply, _| ply <= keep);
         self.thinking = false;
         self.resigned = false;
@@ -197,7 +206,7 @@ impl App {
         let captured = m.is_capture();
         self.game.push(m);
         self.sound(if self.game.pos().is_check() { Sound::Check } else if captured { Sound::Capture } else { Sound::Move });
-        let _ = self.rater.send(((self.number, self.game.moves.len()), self.game.clone()));
+        let _ = self.rater.send(Study::Rate((self.number, self.game.moves.len()), self.game.clone()));
         self.arrows.clear();
         self.marked.clear();
     }
@@ -254,10 +263,139 @@ impl App {
                 }
             }
         }
-        while let Ok(((number, ply), rating)) = self.ratings_in.try_recv() {
-            if number == self.number {
-                self.ratings.insert(ply, rating);
+        while let Ok(result) = self.studied.try_recv() {
+            match result {
+                Studied::Rating((number, ply), rating) if number == self.number && self.review.is_none() => {
+                    self.ratings.insert(ply, rating);
+                }
+                Studied::Position { number, ply, analysis } if number == self.number => {
+                    if let Some(review) = &mut self.review {
+                        // the review's verdicts replace the quick ones given during play
+                        if let Some(r) = &analysis.rating {
+                            self.ratings.insert(ply + 1, r.clone());
+                        }
+                        review[ply] = Some(analysis);
+                    }
+                }
+                _ => {}
             }
+        }
+    }
+
+    fn start_review(&mut self) {
+        self.review = Some(vec![None; self.game.positions.len()]);
+        self.show_ratings = true;
+        self.clear_marks();
+        self.go_to(0);
+        let _ = self.rater.send(Study::Review(self.number, self.game.clone()));
+    }
+
+    fn go_to(&mut self, ply: usize) {
+        self.viewing = (ply < self.game.moves.len()).then_some(ply);
+        self.selected = None;
+        self.dragging = None;
+    }
+
+    /// Positions (before the move) where you went wrong.
+    fn your_mistakes(&self) -> Vec<usize> {
+        (0..self.game.moves.len())
+            .filter(|&i| self.game.positions[i].turn() == self.human)
+            .filter(|&i| self.ratings.get(&(i + 1)).is_some_and(|r| r.better.is_some()))
+            .collect()
+    }
+
+    fn review_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(review) = &self.review else { return };
+        let shown = self.viewing.unwrap_or(self.game.moves.len());
+        let done = review.iter().flatten().count();
+        let total = review.len();
+        let evals: Vec<Option<f32>> = review.iter().map(|a| a.as_ref().map(|a| a.eval)).collect();
+        ui.strong("Game review");
+        if done < total {
+            ui.add(egui::ProgressBar::new(done as f32 / total as f32).text(format!("Stockfish is checking position {done} of {total}")));
+        }
+        // the graph: White's advantage above the middle line, Black's below; click to jump
+        let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 150.0), Sense::click_and_drag());
+        let painter = ui.painter_at(r);
+        painter.rect_filled(r, 6.0, Color32::from_gray(45));
+        let step = r.width() / (total.max(2) - 1) as f32;
+        let point = |i: usize, v: f32| pos2(r.left() + i as f32 * step, r.center().y - v * (r.height() / 2.0 - 6.0));
+        for i in 1..total {
+            if let (Some(a), Some(b)) = (evals[i - 1], evals[i]) {
+                // shade White's share of the board under the line
+                let (p, q) = (point(i - 1, a), point(i, b));
+                let shade = vec![p, q, pos2(q.x, r.bottom()), pos2(p.x, r.bottom())];
+                painter.add(egui::Shape::convex_polygon(shade, Color32::from_gray(150), Stroke::NONE));
+                painter.line_segment([p, q], Stroke::new(2.0, Color32::WHITE));
+            }
+        }
+        painter.line_segment([pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)], Stroke::new(1.0, ACCENT));
+        for (&ply, rating) in &self.ratings {
+            let colour = match rating.mark {
+                "?!" => Color32::from_rgb(230, 190, 30),
+                "?" => Color32::from_rgb(230, 125, 30),
+                "??" => Color32::from_rgb(215, 45, 40),
+                _ => continue,
+            };
+            if let Some(Some(v)) = evals.get(ply) {
+                painter.circle_filled(point(ply, *v), 4.0, colour);
+            }
+        }
+        let x = r.left() + shown as f32 * step;
+        painter.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(2.0, Color32::from_rgb(70, 170, 240)));
+        let clicked = response.interact_pointer_pos().map(|p| (((p.x - r.left()) / step).round().max(0.0) as usize).min(total - 1));
+
+        // summary
+        egui::Grid::new("summary").num_columns(3).min_col_width(100.0).show(ui, |ui| {
+            let side = |mine: bool| -> Vec<&Rating> {
+                self.ratings.iter().filter(|(ply, _)| (self.game.positions[**ply - 1].turn() == self.human) == mine).map(|(_, r)| r).collect()
+            };
+            let (you, fly) = (side(true), side(false));
+            ui.label("");
+            ui.strong("You");
+            ui.strong("Fly");
+            ui.end_row();
+            ui.label("Accuracy");
+            for list in [&you, &fly] {
+                let mean = list.iter().map(|r| r.accuracy).sum::<f32>() / list.len().max(1) as f32;
+                ui.label(if list.is_empty() { "-".into() } else { format!("{mean:.0}%") });
+            }
+            ui.end_row();
+            for (name, mark) in [("Best", "★"), ("Inaccuracies", "?!"), ("Mistakes", "?"), ("Blunders", "??")] {
+                ui.label(name);
+                for list in [&you, &fly] {
+                    ui.label(list.iter().filter(|r| r.mark == mark).count().to_string());
+                }
+                ui.end_row();
+            }
+        });
+
+        // what happened from the position on the board
+        let next = self.ratings.get(&(shown + 1)).map(|rating| {
+            let who = if self.game.positions[shown].turn() == self.human { "You" } else { "The fly" };
+            let better = rating.better.as_ref().map_or(String::new(), |b| format!(" {b} was better."));
+            format!("{who} played {}: {}.{better}", self.game.san[shown], rating.label.to_lowercase())
+        });
+        ui.label(next.unwrap_or_default());
+        ui.small("Green arrow: Stockfish's choice here. Orange arrow: a move that fell short.");
+        let mistakes = self.your_mistakes();
+        let before = mistakes.iter().rev().find(|&&p| p < shown).copied();
+        let after = mistakes.iter().find(|&&p| p > shown).copied();
+        let mut jump = clicked;
+        ui.horizontal(|ui| {
+            if ui.add_enabled(before.is_some(), egui::Button::new("Previous mistake")).clicked() {
+                jump = before;
+            }
+            if ui.add_enabled(after.is_some(), egui::Button::new("Next mistake")).clicked() {
+                jump = after;
+            }
+            if ui.button("Close review").clicked() {
+                jump = Some(self.game.moves.len());
+                self.review = None;
+            }
+        });
+        if let Some(ply) = jump {
+            self.go_to(ply);
         }
     }
 
@@ -292,7 +430,9 @@ impl App {
             // evaluation bar: the fly's opinion
             let (bar, _) = ui.allocate_exact_size(vec2(14.0, side), Sense::hover());
             ui.painter().rect_filled(bar, 3.0, Color32::from_gray(30));
-            let h = side * (0.5 + 0.5 * self.opinion);
+            let ply = self.viewing.unwrap_or(self.game.moves.len());
+            let reviewed = self.review.as_ref().and_then(|r| r[ply].as_ref()).map(|a| a.eval);
+            let h = side * (0.5 + 0.5 * reviewed.unwrap_or(self.opinion));
             let filled = if self.flipped {
                 Rect::from_min_size(bar.min, vec2(14.0, h))
             } else {
@@ -486,13 +626,26 @@ impl App {
                 }
             }
         }
-        for &(a, b) in &self.arrows {
+        let arrow = |a: Square, b: Square, colour: Color32| {
             let (from, to) = (self.square_rect(board, a).center(), self.square_rect(board, b).center());
             let dir = (to - from).normalized();
             let side = vec2(-dir.y, dir.x);
             let neck = to - dir * s * 0.36;
-            painter.line_segment([from + dir * s * 0.25, neck], Stroke::new(s * 0.16, ARROW));
-            painter.add(egui::Shape::convex_polygon(vec![to - dir * s * 0.05, neck + side * s * 0.24, neck - side * s * 0.24], ARROW, Stroke::NONE));
+            painter.line_segment([from + dir * s * 0.25, neck], Stroke::new(s * 0.16, colour));
+            painter.add(egui::Shape::convex_polygon(vec![to - dir * s * 0.05, neck + side * s * 0.24, neck - side * s * 0.24], colour, Stroke::NONE));
+        };
+        if let Some(analysis) = self.review.as_ref().and_then(|r| r[ply].as_ref()) {
+            if analysis.rating.as_ref().is_some_and(|r| r.better.is_some()) {
+                let (a, b) = ends(self.game.moves[ply]);
+                arrow(a, b, Color32::from_rgba_unmultiplied(230, 125, 30, 190));
+            }
+            if let Some(best) = analysis.best {
+                let (a, b) = ends(best);
+                arrow(a, b, Color32::from_rgba_unmultiplied(70, 160, 60, 190));
+            }
+        }
+        for &(a, b) in &self.arrows {
+            arrow(a, b, ARROW);
         }
         // the move's rating, as a badge on the square it landed on
         if self.show_ratings {
@@ -596,9 +749,18 @@ impl App {
             }
             ui.checkbox(&mut self.show_ratings, "Ratings");
         });
+        if self.over().is_some() && !self.game.moves.is_empty() && self.review.is_none() {
+            let button = egui::Button::new(egui::RichText::new("Review game").strong().color(Color32::BLACK)).fill(ACCENT);
+            if ui.add_enabled(self.status.teacher, button).clicked() {
+                self.start_review();
+            }
+        }
         ui.separator();
         self.move_list(ui);
         ui.separator();
+        if self.review.is_some() {
+            return self.review_panel(ui);
+        }
         self.learning_panel(ui);
         ui.separator();
         self.brain_view(ui);
@@ -622,14 +784,14 @@ impl App {
                 }
             });
         });
-        if let Some(r) = self.ratings.get(&shown).filter(|_| self.show_ratings) {
+        if let Some(r) = self.ratings.get(&shown).filter(|_| self.show_ratings && self.review.is_none()) {
             let better = r.better.as_ref().map_or(String::new(), |b| format!(". {b} was better"));
             ui.label(format!("{}: {}{better}", self.game.san[shown - 1], r.label));
         }
         let count = |mark: &str, mine: bool| {
             self.ratings.iter().filter(|(ply, r)| r.mark == mark && (self.game.positions[**ply - 1].turn() == self.human) == mine).count()
         };
-        if self.over().is_some() && self.show_ratings {
+        if self.over().is_some() && self.show_ratings && self.review.is_none() {
             for (who, mine) in [("You", true), ("Fly", false)] {
                 ui.label(format!("{who}: {} best, {} inaccuracies, {} mistakes, {} blunders", count("★", mine), count("?!", mine), count("?", mine), count("??", mine)));
             }
@@ -643,9 +805,7 @@ impl App {
         if home { goto = Some(0); }
         if end { goto = Some(self.game.moves.len()); }
         if let Some(ply) = goto {
-            self.viewing = (ply < self.game.moves.len()).then_some(ply);
-            self.selected = None;
-            self.dragging = None;
+            self.go_to(ply);
         }
     }
 
