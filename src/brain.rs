@@ -4,7 +4,7 @@ use rayon::prelude::*;
 pub const LANES: usize = 16;
 pub const FEATURES: usize = 769;
 const STEPS: usize = 10;
-const LR: f32 = 0.1;
+const LR: f32 = 0.002; // faster rates made the fly worse on the exam (see `--study`)
 type Lane = [f32; LANES];
 
 static DATA: &[u8] = include_bytes!("../data/fly.bin");

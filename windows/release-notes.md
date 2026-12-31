@@ -1,8 +1,10 @@
 Download **FlyChess-Setup.exe** below and run it over your old version. It is not signed, so Windows may
 warn you: choose **More info**, then **Run anyway**.
 
-**New difficulty: Look-ahead fly.** The fly takes its 10 favourite moves, judges every reply to each, and
-picks the one whose three worst replies are least bad. No outside help. In a test on 100 positions it made
-24 blunders against Pure fly's 32. It thinks longer, and stops looking ahead when under 30 seconds.
+**New: learning graph.** Press **Learning graph** to see how the fly, and each saved checkpoint, does on a
+fixed 200-position exam. It updates as the fly practises.
+
+**What testing showed:** practice does not make the fly stronger. The old learning speed often made it
+worse, so it is now much slower. If you practised in an earlier version, press **Original fly**.
 
 Contains Stockfish (GPL-3.0). Check licences and FlyWire's data terms before sharing.

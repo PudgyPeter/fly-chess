@@ -56,6 +56,7 @@ pub struct App {
     ratings: HashMap<usize, Rating>,
     show_ratings: bool,
     checkpoint: String,
+    show_graph: bool,
 }
 
 /// Chess symbols come from a font that Windows already has.
@@ -87,7 +88,7 @@ impl App {
             game: Game::new(), number: 0, human: Color::White, level: Level::Fly, flipped: false,
             resigned: false, thinking: false, viewing: None, selected: None, dragging: None,
             premoves: Vec::new(), promoting: None, arrows: Vec::new(), marked: Vec::new(), right_from: None,
-            ratings: HashMap::new(), show_ratings: true, checkpoint: String::new(),
+            ratings: HashMap::new(), show_ratings: true, checkpoint: String::new(), show_graph: false,
         }
     }
 
@@ -826,6 +827,9 @@ impl App {
                 self.status.practising = !self.status.practising;
                 let _ = self.fly.send(Command::Practise(self.status.practising));
             }
+            if ui.button("Learning graph").clicked() {
+                self.show_graph = !self.show_graph;
+            }
         });
         ui.label(format!("{} positions studied, {} practice games", self.status.learned, self.status.games));
         ui.horizontal(|ui| {
@@ -853,6 +857,51 @@ impl App {
                 let _ = self.fly.send(Command::Reset);
             }
         });
+    }
+
+    fn graph_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_graph;
+        egui::Window::new("Learning graph").open(&mut open).collapsible(false).resizable(false).default_pos(pos2(60.0, 80.0)).show(ctx, |ui| {
+            let graph = &self.status.graph;
+            let (Some(original), Some((studied, now))) = (graph.original, graph.now) else {
+                ui.label("Waking the fly…");
+                return;
+            };
+            let per100 = |s: f32| s * 100.0;
+            ui.label("Blunders per 100 moves in a fixed 200-position exam. Lower is better.");
+            let (r, _) = ui.allocate_exact_size(vec2(600.0, 320.0), Sense::hover());
+            let painter = ui.painter_at(r);
+            painter.rect_filled(r, 6.0, Color32::from_gray(22));
+            let plot = Rect::from_min_max(r.min + vec2(42.0, 12.0), r.max - vec2(14.0, 28.0));
+            let points = graph.live.iter().chain(&graph.checkpoints);
+            let most = points.clone().map(|p| p.0).max().unwrap_or(0).max(1000) as f32;
+            let top = points.map(|p| per100(p.1.blunders)).fold(per100(original.blunders) + 10.0, f32::max).ceil() + 2.0;
+            let bottom = graph.live.iter().chain(&graph.checkpoints).map(|p| per100(p.1.blunders)).fold(per100(original.blunders) - 10.0, f32::min).floor().max(2.0) - 2.0;
+            let at = |x: u64, y: f32| pos2(plot.left() + x as f32 / most * plot.width(), plot.bottom() - (y - bottom) / (top - bottom) * plot.height());
+            let font = FontId::proportional(12.0);
+            let ink = Color32::from_gray(160);
+            // changes inside this band could easily be chance
+            let base = per100(original.blunders);
+            painter.rect_filled(Rect::from_min_max(pos2(plot.left(), at(0, base + 6.0).y), pos2(plot.right(), at(0, base - 6.0).y)), 0.0, Color32::from_gray(48));
+            painter.add(egui::Shape::dashed_line(&[at(0, base), pos2(plot.right(), at(0, base).y)], Stroke::new(1.5, ink), 6.0, 4.0));
+            for i in 0..=4 {
+                let v = bottom + (top - bottom) * i as f32 / 4.0;
+                painter.text(pos2(plot.left() - 6.0, at(0, v).y), Align2::RIGHT_CENTER, format!("{v:.0}"), font.clone(), ink);
+            }
+            painter.text(pos2(plot.left(), r.bottom() - 6.0), Align2::LEFT_BOTTOM, "0", font.clone(), ink);
+            painter.text(pos2(plot.right(), r.bottom() - 6.0), Align2::RIGHT_BOTTOM, format!("{most:.0} positions studied"), font.clone(), ink);
+            for pair in graph.live.windows(2) {
+                painter.line_segment([at(pair[0].0, per100(pair[0].1.blunders)), at(pair[1].0, per100(pair[1].1.blunders))], Stroke::new(2.0, ACCENT));
+            }
+            for p in &graph.checkpoints {
+                painter.circle_filled(at(p.0, per100(p.1.blunders)), 3.5, Color32::from_rgb(70, 170, 240));
+            }
+            painter.circle_filled(at(studied, per100(now.blunders)), 5.0, ACCENT);
+            ui.label(format!("Original fly: {base:.0}.  Now: {:.0}, after {studied} positions.", per100(now.blunders)));
+            ui.small("Gold: this session. Blue: saved checkpoints. Dashed: the original fly. Inside the grey band, a change may just be chance.");
+            ui.small("In testing, practice did not make the fly better: its brain never changes, only a small decoder.");
+        });
+        self.show_graph = open;
     }
 
     fn brain_view(&self, ui: &mut egui::Ui) {
@@ -887,6 +936,9 @@ impl eframe::App for App {
         self.receive();
         egui::Panel::right("side").exact_size(420.0).show(ui, |ui| self.side_panel(ui));
         egui::CentralPanel::default().show(ui, |ui| self.board(ui));
+        if self.show_graph {
+            self.graph_window(ui.ctx());
+        }
     }
 
     fn on_exit(&mut self) {

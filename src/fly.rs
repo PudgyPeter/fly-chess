@@ -212,18 +212,24 @@ impl Fly {
     }
 
     pub fn load(&mut self, name: &str) -> bool {
-        let Ok(b) = std::fs::read(self.folder.join(name)) else { return false };
+        let Some(decoder) = self.open(name) else { return false };
+        self.decoder = decoder;
+        self.unsaved = 0;
+        true
+    }
+
+    /// Reads a checkpoint without switching to it.
+    pub fn open(&self, name: &str) -> Option<Decoder> {
+        let b = std::fs::read(self.folder.join(name)).ok()?;
         if b.len() != 20 + 4 * self.brain.outputs() {
-            return false;
+            return None;
         }
-        self.decoder = Decoder {
+        Some(Decoder {
             learned: u64::from_le_bytes(b[0..8].try_into().unwrap()),
             games: u64::from_le_bytes(b[8..16].try_into().unwrap()),
             b: f32::from_le_bytes(b[16..20].try_into().unwrap()),
             w: b[20..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
-        };
-        self.unsaved = 0;
-        true
+        })
     }
 
     pub fn reset(&mut self) {

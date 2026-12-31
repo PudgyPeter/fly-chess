@@ -17,6 +17,10 @@ Higher difficulty levels get help from a material checker or from Stockfish.
 `flychess --benchmark 100` compares ways of choosing moves. Over 100 positions, looking ahead cut blunders
 from 32 to 24.
 
+Practice has not been shown to help. Over 30,000 positions from two exams, learning rates of 0.01 and above
+made the fly worse or no better; the app uses 0.002, which is roughly neutral. Reproduce with
+`flychess --study 30000 data/exam.bin` (exams are built by `flychess --make-exam`).
+
 `cargo run --release` to run (uses `stockfish` if it can find one). GitHub Actions builds the installer,
 runs a self-test and takes a screenshot on Windows.
 

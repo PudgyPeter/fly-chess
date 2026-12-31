@@ -1,6 +1,8 @@
 //! Background threads, so the window never freezes. There is exactly one fly thread, so
 //! practice can never be started twice.
 use crate::chess_game::Game;
+use crate::exam::{Exam, Score, BUILT_IN};
+use std::collections::HashMap;
 use crate::fly::{Fly, Level, Thought};
 use crate::review::{self, Analysis, Rating};
 use crate::teacher::Teacher;
@@ -29,6 +31,50 @@ pub struct Status {
     pub games: u64,
     pub checkpoints: Vec<String>,
     pub teacher: bool,
+    pub graph: Graph,
+}
+
+/// Exam results, as (positions studied, score).
+#[derive(Clone, Default)]
+pub struct Graph {
+    pub original: Option<Score>,
+    pub now: Option<(u64, Score)>,
+    pub live: Vec<(u64, Score)>, // while practising or playing with learning on
+    pub checkpoints: Vec<(u64, Score)>,
+}
+
+/// Sits the exam for the current decoder and each checkpoint, remembering results.
+struct Examiner {
+    exam: Exam,
+    saved: HashMap<String, Option<(u64, Score)>>,
+    graph: Graph,
+}
+
+impl Examiner {
+    fn update(&mut self, fly: &Fly, checkpoints: &[String]) -> Graph {
+        let learned = fly.decoder.learned;
+        let original = *self.graph.original.get_or_insert_with(|| self.exam.sit(&fly.brain.fresh_decoder()));
+        // the exam is quick, but not quick enough to sit after every practice move
+        let stale = self.graph.now.is_none_or(|(at, _)| learned < at || learned >= at + 250);
+        if stale {
+            let score = self.exam.sit(&fly.decoder);
+            if self.graph.now.is_some_and(|(at, _)| learned < at) || learned == 0 {
+                self.graph.live.clear(); // loaded an earlier checkpoint, or started over
+            }
+            self.graph.now = Some((learned, score));
+            self.graph.live.push((learned, score));
+            if learned == 0 {
+                self.graph.live = vec![(0, original)];
+            }
+        }
+        self.graph.checkpoints = checkpoints
+            .iter()
+            .filter_map(|name| {
+                *self.saved.entry(name.clone()).or_insert_with(|| fly.open(name).map(|d| (d.learned, self.exam.sit(&d))))
+            })
+            .collect();
+        self.graph.clone()
+    }
 }
 
 pub enum Reply {
@@ -47,18 +93,21 @@ pub fn spawn(folder: PathBuf, ctx: Context) -> (Sender<Command>, Receiver<Reply>
 fn run(folder: PathBuf, commands: Receiver<Command>, replies: Sender<Reply>, ctx: Context) {
     let mut fly = Fly::new(folder, Teacher::start());
     let mut practising = false;
-    let mut practice = (Game::new(), true); // kept while paused, so restarting resumes it
+    let mut practice = Practice::new(); // kept while paused, so restarting resumes it
     let send = |r| {
         let _ = replies.send(r);
         ctx.request_repaint();
     };
-    let status = |fly: &Fly, practising| {
+    let mut examiner = Examiner { exam: Exam::read(BUILT_IN, fly.brain.outputs()), saved: HashMap::new(), graph: Graph::default() };
+    let mut status = |fly: &Fly, practising| {
+        let checkpoints = fly.checkpoints();
         Reply::Status(Status {
+            graph: examiner.update(fly, &checkpoints),
             learning: fly.learning,
             practising,
             learned: fly.decoder.learned,
             games: fly.decoder.games,
-            checkpoints: fly.checkpoints(),
+            checkpoints,
             teacher: fly.teacher.is_some(),
         })
     };
@@ -78,7 +127,7 @@ fn run(folder: PathBuf, commands: Receiver<Command>, replies: Sender<Reply>, ctx
             }
         };
         match command {
-            None => practise_one_move(&mut fly, &mut practice),
+            None => practice.one_move(&mut fly),
             Some(Command::Think { id, game, level }) => {
                 if let Some(thought) = fly.think(&game, level) {
                     send(Reply::Thought { id, thought });
@@ -114,12 +163,22 @@ fn run(folder: PathBuf, commands: Receiver<Command>, replies: Sender<Reply>, ctx
 }
 
 /// One move of a practice game. The fly's opponent is half random, half itself.
-fn practise_one_move(fly: &mut Fly, practice: &mut (Game, bool)) {
-    if practice.0.result().is_some() || practice.0.moves.len() >= 120 {
-        fly.decoder.games += 1;
-        *practice = (Game::new(), fly.random() < 0.5);
+pub struct Practice {
+    game: Game,
+    fly_is_white: bool,
+}
+
+impl Practice {
+    pub fn new() -> Practice {
+        Practice { game: Game::new(), fly_is_white: true }
     }
-    let (game, fly_is_white) = practice;
+
+    pub fn one_move(&mut self, fly: &mut Fly) {
+    if self.game.result().is_some() || self.game.moves.len() >= 120 {
+        fly.decoder.games += 1;
+        *self = Practice { game: Game::new(), fly_is_white: fly.random() < 0.5 };
+    }
+    let Practice { game, fly_is_white } = self;
     let fly_turn = (game.pos().turn() == shakmaty::Color::White) == *fly_is_white;
     let legal: Vec<Move> = game.pos().legal_moves().into_iter().collect();
     // a few random opening moves, so games do not all study the same starting positions
@@ -130,6 +189,7 @@ fn practise_one_move(fly: &mut Fly, practice: &mut (Game, bool)) {
     if let Some(m) = chosen {
         game.push(m);
     }
+}
 }
 
 /// Work for the second Stockfish, which never holds up the fly.

@@ -41,6 +41,9 @@ fn check(log: &mut String) -> Option<()> {
     writeln!(log, "{} positions in {millis} ms; largest difference from Python {worst:.5}", boards.len()).ok()?;
     (worst < 0.01).then_some(())?;
 
+    let score = crate::exam::Exam::read(crate::exam::BUILT_IN, fly.brain.outputs()).sit(&fly.decoder);
+    writeln!(log, "exam: {:.0} blunders per 100", score.blunders * 100.0).ok()?;
+    (score.blunders > 0.05 && score.blunders < 0.6).then_some(())?;
     fly.learning = true;
     for level in Level::ALL {
         let start = Instant::now();
