@@ -1,7 +1,10 @@
 //! The window.
 use crate::chess_game::{ends, Game};
+use crate::clock::{Clock, CONTROLS};
 use crate::coach;
 use crate::fly::Level;
+use crate::pieces::Pieces;
+use crate::sound::{self, Sound};
 use crate::worker::{self, Command, Rating, Reply, Status};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Rect, Sense, Stroke, StrokeKind};
 use shakmaty::{Color, Move, Piece, Position, Role, Square};
@@ -16,6 +19,12 @@ const ARROW: Color32 = Color32::from_rgba_premultiplied(190, 120, 0, 200);
 type Id = (u64, usize);
 
 pub struct App {
+    art: Pieces,
+    clock: Clock,
+    control: usize, // time control for the next game
+    muted: bool,
+    announced_end: bool,
+    warned_low: bool,
     fly: Sender<Command>,
     replies: Receiver<Reply>,
     rater: Sender<(Id, Game)>,
@@ -59,31 +68,6 @@ fn install_font(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn glyph(role: Role) -> &'static str {
-    match role {
-        Role::Pawn => "♟",
-        Role::Knight => "♞",
-        Role::Bishop => "♝",
-        Role::Rook => "♜",
-        Role::Queen => "♛",
-        Role::King => "♚",
-    }
-}
-
-fn draw_piece(painter: &egui::Painter, centre: egui::Pos2, size: f32, piece: Piece) {
-    let font = FontId::new(size, FontFamily::Name("chess".into()));
-    let (fill, edge) = if piece.color == Color::White {
-        (Color32::WHITE, Color32::from_gray(20))
-    } else {
-        (Color32::from_gray(20), Color32::from_gray(190))
-    };
-    let o = (size / 40.0).max(1.0);
-    for d in [vec2(-o, 0.0), vec2(o, 0.0), vec2(0.0, -o), vec2(0.0, o), vec2(-o, -o), vec2(o, o), vec2(-o, o), vec2(o, -o)] {
-        painter.text(centre + d, Align2::CENTER_CENTER, glyph(piece.role), font.clone(), edge);
-    }
-    painter.text(centre, Align2::CENTER_CENTER, glyph(piece.role), font, fill);
-}
-
 impl App {
     pub fn new(cc: &eframe::CreationContext) -> App {
         install_font(&cc.egui_ctx);
@@ -92,6 +76,7 @@ impl App {
         let (fly, replies) = worker::spawn(base.join("FlyChess").join("checkpoints"), cc.egui_ctx.clone());
         let (rater, ratings_in) = worker::spawn_rater(cc.egui_ctx.clone());
         App {
+            art: Pieces::load(&cc.egui_ctx), clock: Clock::new(0), control: 0, muted: false, announced_end: false, warned_low: false,
             fly, replies, rater, ratings_in,
             status: Status::default(), dots: Vec::new(), activity: Vec::new(), opinion: 0.0,
             game: Game::new(), number: 0, human: Color::White, level: Level::Fly, flipped: false,
@@ -102,7 +87,45 @@ impl App {
     }
 
     fn over(&self) -> Option<String> {
-        if self.resigned { Some("You resigned".into()) } else { self.game.result() }
+        if self.resigned {
+            return Some("You resigned".into());
+        }
+        if let Some(loser) = self.clock.flagged {
+            // you cannot win on time with nothing that could ever give mate
+            return Some(if self.game.pos().has_insufficient_material(!loser) {
+                "Draw: time ran out, but mate was impossible".into()
+            } else {
+                format!("{} wins on time", if loser == Color::White { "Black" } else { "White" })
+            });
+        }
+        self.game.result()
+    }
+
+    fn sound(&self, s: Sound) {
+        if !self.muted {
+            sound::play(s);
+        }
+    }
+
+    /// Runs the clocks and announces the end of the game. Called every frame.
+    fn keep_time(&mut self, ctx: &egui::Context) {
+        let running = !self.game.moves.is_empty() && !self.resigned && self.game.result().is_none();
+        self.clock.tick(self.game.pos().turn(), running);
+        if running && self.clock.enabled() && self.clock.flagged.is_none() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            if !self.warned_low && self.clock.left(self.human) < std::time::Duration::from_secs(10) {
+                self.warned_low = true;
+                self.sound(Sound::LowTime);
+            }
+        }
+        if self.over().is_some() && !self.announced_end {
+            self.announced_end = true;
+            self.thinking = false;
+            self.premoves.clear();
+            self.dragging = None;
+            self.promoting = None;
+            self.sound(Sound::End);
+        }
     }
 
     fn ask_fly(&mut self) {
@@ -128,6 +151,9 @@ impl App {
         self.flipped = human == Color::Black;
         self.game = Game::new();
         self.resigned = false;
+        self.clock = Clock::new(self.control);
+        self.announced_end = false;
+        self.warned_low = false;
         self.thinking = false;
         self.viewing = None;
         self.ratings.clear();
@@ -156,12 +182,21 @@ impl App {
         self.ratings.retain(|&ply, _| ply <= keep);
         self.thinking = false;
         self.resigned = false;
+        self.announced_end = false;
         self.viewing = None;
         self.clear_marks();
     }
 
     fn play(&mut self, m: Move) {
+        let mover = self.game.pos().turn();
+        self.clock.tick(mover, !self.game.moves.is_empty());
+        if self.clock.flagged.is_some() {
+            return; // the flag fell first
+        }
+        self.clock.add_increment(mover);
+        let captured = m.is_capture();
         self.game.push(m);
+        self.sound(if self.game.pos().is_check() { Sound::Check } else if captured { Sound::Capture } else { Sound::Move });
         let _ = self.rater.send(((self.number, self.game.moves.len()), self.game.clone()));
         self.arrows.clear();
         self.marked.clear();
@@ -198,7 +233,7 @@ impl App {
                 Reply::Ready { dots } => self.dots = dots,
                 Reply::Status(s) => self.status = s,
                 Reply::Thought { id, thought } => {
-                    if id != (self.number, self.game.moves.len()) || self.resigned {
+                    if id != (self.number, self.game.moves.len()) || self.over().is_some() {
                         continue;
                     }
                     self.thinking = false;
@@ -251,8 +286,8 @@ impl App {
 
     fn board(&mut self, ui: &mut egui::Ui) {
         let room = ui.available_size();
-        let side = (room.x - 26.0).min(room.y - 76.0).max(320.0);
-        self.player_line(ui, self.flipped == false, side);
+        let side = (room.x - 26.0).min(room.y - 84.0).max(320.0);
+        self.player_line(ui, self.flipped, side);
         ui.horizontal(|ui| {
             // evaluation bar: the fly's opinion
             let (bar, _) = ui.allocate_exact_size(vec2(14.0, side), Sense::hover());
@@ -269,30 +304,50 @@ impl App {
             self.paint_board(ui, board);
             self.promotion_picker(ui, board);
         });
-        self.player_line(ui, self.flipped, side);
+        self.player_line(ui, !self.flipped, side);
     }
 
     /// Name and captured pieces for one side.
     fn player_line(&self, ui: &mut egui::Ui, white: bool, width: f32) {
         let colour = if white { Color::White } else { Color::Black };
         let pos = &self.game.positions[self.viewing.unwrap_or(self.game.moves.len())];
-        let mut taken = String::new();
+        let mut taken = Vec::new();
         let mut lead = 0;
         for (role, start) in [(Role::Pawn, 8), (Role::Knight, 2), (Role::Bishop, 2), (Role::Rook, 2), (Role::Queen, 1)] {
             let count = |c| (pos.board().by_piece(Piece { color: c, role })).count() as i32;
             for _ in 0..(start - count(!colour)).max(0) {
-                taken.push_str(glyph(role));
+                taken.push(role);
             }
             lead += coach::value(role) / 100 * (count(colour) - count(!colour));
         }
         let name = if colour == self.human { "You".to_string() } else { format!("Fly Chess ({})", self.level.name()) };
-        let extra = if lead > 0 { format!("+{lead}") } else { String::new() };
-        ui.allocate_ui(vec2(width, 26.0), |ui| {
+        ui.allocate_ui(vec2(width + 22.0, 30.0), |ui| {
+            ui.set_width(width + 22.0);
             ui.horizontal(|ui| {
                 ui.add_space(22.0);
                 ui.strong(name);
-                ui.label(egui::RichText::new(taken).family(FontFamily::Name("chess".into())).size(18.0));
-                ui.label(extra);
+                let (r, _) = ui.allocate_exact_size(vec2(taken.len() as f32 * 13.0 + 10.0, 24.0), Sense::hover());
+                for (i, role) in taken.iter().enumerate() {
+                    let centre = r.left_center() + vec2(12.0 + i as f32 * 13.0, 0.0);
+                    ui.painter().circle_filled(centre, 9.0, Color32::from_gray(if colour == Color::White { 130 } else { 70 }));
+                    self.art.draw(ui.painter(), centre, 22.0, Piece { color: !colour, role: *role });
+                }
+                if lead > 0 {
+                    ui.label(format!("+{lead}"));
+                }
+                if self.clock.enabled() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let active = !self.game.moves.is_empty() && self.over().is_none() && self.game.pos().turn() == colour;
+                        let low = self.clock.left(colour) < std::time::Duration::from_secs(20);
+                        let text = egui::RichText::new(self.clock.show(colour)).monospace().size(20.0);
+                        let (fill, ink) = match (active, low) {
+                            (_, true) => (Color32::from_rgb(170, 40, 35), Color32::WHITE),
+                            (true, false) => (Color32::from_gray(225), Color32::BLACK),
+                            _ => (Color32::from_gray(45), Color32::from_gray(170)),
+                        };
+                        egui::Frame::new().fill(fill).corner_radius(4).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| ui.label(text.color(ink)));
+                    });
+                }
             });
         });
     }
@@ -410,7 +465,7 @@ impl App {
         for sq in Square::ALL {
             if let Some(p) = pieces[sq as usize] {
                 if self.dragging != Some(sq) {
-                    draw_piece(painter, self.square_rect(board, sq).center(), s * 0.82, p);
+                    self.art.draw(painter, self.square_rect(board, sq).center(), s * 0.94, p);
                 }
             }
         }
@@ -457,7 +512,7 @@ impl App {
         }
         if let (Some(from), Some(p)) = (self.dragging, ui.input(|i| i.pointer.interact_pos())) {
             if let Some(piece) = pieces[from as usize] {
-                draw_piece(painter, p, s * 0.95, piece);
+                self.art.draw(painter, p, s * 1.05, piece);
             }
         }
         painter.rect_stroke(board, 0.0, Stroke::new(1.0, Color32::BLACK), StrokeKind::Outside);
@@ -472,7 +527,7 @@ impl App {
             let r = Rect::from_min_size(board.center() + vec2((i as f32 - 2.0) * s, -s / 2.0), vec2(s, s));
             let response = ui.interact(r, ui.scope_id().with(("promote", i)), Sense::click());
             ui.painter().rect_filled(r.shrink(3.0), 6.0, if response.hovered() { ACCENT } else { LIGHT });
-            draw_piece(ui.painter(), r.center(), s * 0.75, Piece { color: colour, role });
+            self.art.draw(ui.painter(), r.center(), s * 0.9, Piece { color: colour, role });
             if response.clicked() {
                 self.promoting = None;
                 if let Some(m) = self.legal(from, to).into_iter().find(|m| m.promotion() == Some(role)) {
@@ -511,7 +566,21 @@ impl App {
         });
         ui.small(self.level.explain());
         ui.horizontal(|ui| {
-            if ui.button("Take back").clicked() {
+            egui::ComboBox::from_id_salt("clock").selected_text(CONTROLS[self.control].0).show_ui(ui, |ui| {
+                for (i, c) in CONTROLS.iter().enumerate() {
+                    ui.selectable_value(&mut self.control, i, c.0);
+                }
+            });
+            if self.control != self.clock.control {
+                ui.small("applies to the next game");
+            }
+            let mut sounds = !self.muted;
+            if ui.checkbox(&mut sounds, "Sounds").changed() {
+                self.muted = !sounds;
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!self.clock.enabled(), egui::Button::new("Take back")).clicked() {
                 self.take_back();
             }
             if ui.button("Flip").clicked() {
@@ -651,6 +720,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.keep_time(ui.ctx());
         self.receive();
         egui::Panel::right("side").exact_size(420.0).show(ui, |ui| self.side_panel(ui));
         egui::CentralPanel::default().show(ui, |ui| self.board(ui));
