@@ -7,19 +7,38 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - name: Build installer
+      - name: Build the app
+        run: cargo build --release --locked
+      - name: Fetch Stockfish
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          curl.exe -sSfL -o build\sf.zip https://github.com/official-stockfish/Stockfish/releases/download/sf_17/stockfish-windows-x86-64-sse41-popcnt.zip
+          Expand-Archive build\sf.zip build\sf
+          Copy-Item (Get-ChildItem build\sf -Recurse -Filter stockfish*.exe)[0].FullName build\stockfish.exe
+          Copy-Item (Get-ChildItem build\sf -Recurse -Filter Copying.txt)[0].FullName build\Stockfish-licence.txt
+      - name: Build the installer
         shell: pwsh
         run: |
           choco install nsis -y --no-progress
-          $env:Path += ";C:\Program Files (x86)\NSIS"
-          .\windows\build.ps1
-      - name: Install it
+          & "C:\Program Files (x86)\NSIS\makensis.exe" windows\installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "installer failed" }
+      - name: Install and self-test
         shell: pwsh
-        run: Start-Process .\FlyChess-Setup.exe -ArgumentList "/S" -Wait
-      - name: Start the app and play a move
+        run: |
+          Start-Process .\FlyChess-Setup.exe -ArgumentList "/S" -Wait
+          $p = Start-Process "$env:LOCALAPPDATA\FlyChess\flychess.exe" -ArgumentList "--selftest","$PWD\selftest.txt" -Wait -PassThru
+          Get-Content selftest.txt
+          if ($p.ExitCode -ne 0) { throw "self-test failed" }
+      - name: Open the window
         shell: pwsh
-        run: python tests\smoke.py "$env:LOCALAPPDATA\FlyChess"
+        run: .\windows\screenshot.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: FlyChess-Setup
           path: FlyChess-Setup.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshot
+          path: screenshot.png

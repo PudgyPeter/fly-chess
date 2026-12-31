@@ -1,4 +1,4 @@
-__pycache__/
-checkpoints/
+target/
 build/
 *.exe
+__pycache__/

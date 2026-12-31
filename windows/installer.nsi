@@ -1,6 +1,5 @@
 Unicode true
 SetCompressor /SOLID lzma
-SetCompressorDictSize 64
 Name "Fly Chess"
 OutFile "..\FlyChess-Setup.exe"
 InstallDir "$LOCALAPPDATA\FlyChess"
@@ -10,20 +9,25 @@ Page instfiles
 UninstPage uninstConfirm
 UninstPage instfiles
 Section
+  ; remove the earlier Python version, if present
+  RMDir /r "$INSTDIR\runtime"
+  RMDir /r "$INSTDIR\app"
+  Delete "$INSTDIR\README.txt"
   SetOutPath "$INSTDIR"
-  File /r "..\build\FlyChess\*"
+  File "..\target\release\flychess.exe"
+  File "..\build\stockfish.exe"
+  File "..\build\Stockfish-licence.txt"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  CreateShortcut "$DESKTOP\Fly Chess.lnk" "$INSTDIR\FlyChess.exe"
-  CreateShortcut "$SMPROGRAMS\Fly Chess.lnk" "$INSTDIR\FlyChess.exe"
+  CreateShortcut "$DESKTOP\Fly Chess.lnk" "$INSTDIR\flychess.exe"
+  CreateShortcut "$SMPROGRAMS\Fly Chess.lnk" "$INSTDIR\flychess.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\FlyChess" "DisplayName" "Fly Chess"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\FlyChess" "UninstallString" '"$INSTDIR\Uninstall.exe"'
 SectionEnd
 Section "Uninstall"
-  ; only remove what was installed; saved checkpoints are kept
-  RMDir /r "$INSTDIR\runtime"
-  RMDir /r "$INSTDIR\app"
-  Delete "$INSTDIR\FlyChess.exe"
-  Delete "$INSTDIR\README.txt"
+  ; saved checkpoints are kept
+  Delete "$INSTDIR\flychess.exe"
+  Delete "$INSTDIR\stockfish.exe"
+  Delete "$INSTDIR\Stockfish-licence.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$DESKTOP\Fly Chess.lnk"

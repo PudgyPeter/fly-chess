@@ -1,0 +1,56 @@
+//! `FlyChess.exe --selftest report.txt`: checks the installed app without opening a window.
+use crate::chess_game::{features, uci, Game};
+use crate::fly::{Fly, Level};
+use crate::teacher::Teacher;
+use shakmaty::Position;
+use std::fmt::Write;
+use std::time::Instant;
+
+pub fn run(report: &str) {
+    let mut log = String::new();
+    let ok = check(&mut log);
+    let _ = writeln!(log, "{}", if ok.is_some() { "PASS" } else { "FAIL" });
+    let _ = std::fs::write(report, &log);
+    print!("{log}");
+    std::process::exit(if ok.is_some() { 0 } else { 1 });
+}
+
+fn check(log: &mut String) -> Option<()> {
+    let folder = std::env::temp_dir().join(format!("flychess-selftest-{}", std::process::id()));
+    let teacher = Teacher::start();
+    writeln!(log, "Stockfish found: {}", teacher.is_some()).ok()?;
+    teacher.as_ref()?;
+    let mut fly = Fly::new(folder.clone(), teacher);
+    let mut game = Game::new();
+    game.push(game.pos().legal_moves().into_iter().find(|m| uci(*m) == "e2e4")?);
+
+    // the Rust brain must agree with the original Python one
+    let moves = game.pos().legal_moves();
+    let boards: Vec<_> = moves.iter().map(|&m| { let mut p = game.pos().clone(); p.play_unchecked(m); features(&p) }).collect();
+    let start = Instant::now();
+    let (z, _) = fly.brain.read(&boards);
+    let millis = start.elapsed().as_millis();
+    let mut worst = 0.0f32;
+    for line in include_str!("../tests/reference.txt").lines() {
+        let (name, value) = line.split_once(' ')?;
+        let i = moves.iter().position(|m| uci(*m) == name)?;
+        worst = worst.max((fly.decoder.value(&z[i]) - value.parse::<f32>().ok()?).abs());
+    }
+    writeln!(log, "{} positions in {millis} ms; largest difference from Python {worst:.5}", boards.len()).ok()?;
+    (worst < 0.01).then_some(())?;
+
+    fly.learning = true;
+    for level in Level::ALL {
+        let start = Instant::now();
+        let t = fly.think(&game, level)?;
+        writeln!(log, "{}: {} ({} ms)", level.name(), uci(t.mv), start.elapsed().as_millis()).ok()?;
+    }
+    (fly.decoder.learned > 0 && fly.save("manual")).then_some(())?;
+    let name = fly.checkpoints().first()?.clone();
+    fly.reset();
+    (fly.load(&name) && fly.decoder.learned > 0).then_some(())?;
+    let rating = crate::worker::rate(fly.teacher.as_mut()?, &game)?;
+    writeln!(log, "e4 rated: {}; checkpoints work", rating.label).ok()?;
+    let _ = std::fs::remove_dir_all(folder);
+    Some(())
+}
